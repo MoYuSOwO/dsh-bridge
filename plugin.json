@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "dsh-bridge",
+  "displayName": "DeepSeek Harness",
+  "version": "2.0.0",
+  "description": "跨平台（macOS / Windows / Linux）将开发任务委派给本机 DeepSeek Harness。支持原生 Sidecar 实时进度面板、追问表单与内置可视化设置菜单。",
+  "suggestedPrompts": [
+    "用 DeepSeek Harness 在这个项目里实现 X，验收标准是 Y",
+    "让 DeepSeek Harness 先复现再修这个测试失败"
+  ],
+  "keywords": ["deepseek", "harness", "mcp", "sidecar", "delegation", "subagent"],
+  "license": "MIT"
+}

@@ -1,0 +1,32 @@
+{
+  "name": "dsh-bridge",
+  "version": "2.0.0",
+  "description": "Cross-platform Antigravity plugin: native Sidecar panel + Settings UI + background CLI runner + MCP bridge for local DeepSeek Harness",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "os": [
+    "darwin",
+    "win32",
+    "linux"
+  ],
+  "bin": {
+    "dsh-bridge": "server.mjs",
+    "dsh-run": "dsh-run.mjs"
+  },
+  "scripts": {
+    "build": "node app/build.mjs",
+    "install-plugin": "node install-plugin.mjs",
+    "test": "node verify-config.mjs && node verify-sidecar.mjs",
+    "test:config": "node verify-config.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
