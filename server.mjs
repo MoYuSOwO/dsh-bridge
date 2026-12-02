@@ -13,6 +13,7 @@ import {
   createLogger,
   pruneSessions,
   notifyDesktop,
+  isPidAlive,
   signalCancelProcess,
 } from './dsh-runtime.mjs';
 import {
@@ -22,6 +23,8 @@ import {
   waitForAnswerFile,
   watchCancel,
   writeCancel,
+  markRunCancelled,
+  reconcileStaleRun,
   listRuns,
   isPanelActive,
   pruneRuns,
@@ -40,6 +43,15 @@ function maybeNotifyUser(kind, detail) {
 }
 
 runtime.onEvent((type, payload) => {
+  if (type === 'runtime-started') {
+    model.dshPid = payload?.pid || null;
+    model.rev++;
+    model.updatedAt = Date.now();
+    if (model.status === 'running' || model.status === 'waiting-answer') {
+      writeRunState(model, { immediate: true });
+    }
+    return;
+  }
   const changed = model.applyEvent(type, payload, {
     onTurnEnd: () => {
       pruneSessions(log);
@@ -163,7 +175,7 @@ server.registerTool(
       model.rev++;
       model.updatedAt = Date.now();
       flushRunWrites(model);
-      await runtime.shutdown();
+      await runtime.shutdown({ force: true });
     });
 
     (async () => {
@@ -212,7 +224,8 @@ server.registerTool(
     inputSchema: {},
   },
   async () => {
-    const latest = model.status !== 'idle' ? model.toCompactState() : (listRuns({ limit: 1 })[0] ?? model.toCompactState());
+    let latest = model.status !== 'idle' ? model.toCompactState() : (listRuns({ limit: 1 })[0] ?? model.toCompactState());
+    latest = reconcileStaleRun(latest, { isPidAliveFn: isPidAlive, graceMs: 5000 });
     return {
       content: [{ type: 'text', text: summarize(latest) }],
       structuredContent: latest,
@@ -224,11 +237,18 @@ server.registerTool(
   'dsh_cancel',
   {
     title: '取消 DSH 任务',
-    description: '中断当前正在运行的 DSH 任务（支持本 MCP 任务与 dsh-run.mjs 后台任务）。',
-    inputSchema: {},
+    description: '中断正在运行的 DSH 任务（支持本 MCP 任务与 dsh-run.mjs 后台任务；可选指定 runId）。',
+    inputSchema: {
+      runId: z.string().optional().describe('要取消的任务 runId；省略则取消所有仍在运行/等待回答的任务。'),
+    },
   },
-  async () => {
-    if (model.status === 'running' || model.status === 'waiting-answer') {
+  async ({ runId } = {}) => {
+    const cancelledList = [];
+
+    if (
+      (model.status === 'running' || model.status === 'waiting-answer') &&
+      (!runId || model.runId === runId)
+    ) {
       activeAbort?.abort();
       stopCancelWatch();
       model.status = 'cancelled';
@@ -236,15 +256,32 @@ server.registerTool(
       model.rev++;
       model.updatedAt = Date.now();
       flushRunWrites(model);
-      await runtime.shutdown();
-      return { content: [{ type: 'text', text: '已取消。' }], structuredContent: model.toCompactState() };
+      await runtime.shutdown({ force: true });
+      cancelledList.push(model.runId);
     }
 
-    const latest = listRuns({ limit: 1 })[0];
-    if (latest && (latest.status === 'running' || latest.status === 'waiting-answer')) {
-      writeCancel(latest.runId);
-      signalCancelProcess(latest.pid);
-      return { content: [{ type: 'text', text: `已发送取消信号给 ${latest.runId}。` }], structuredContent: latest };
+    const allRuns = listRuns({ limit: 30 }).map((r) =>
+      reconcileStaleRun(r, { isPidAliveFn: isPidAlive, graceMs: 5000 }),
+    );
+    const activeRuns = allRuns.filter(
+      (r) =>
+        (r.status === 'running' || r.status === 'waiting-answer') &&
+        !cancelledList.includes(r.runId) &&
+        (!runId || r.runId === runId),
+    );
+
+    for (const r of activeRuns) {
+      writeCancel(r.runId);
+      signalCancelProcess(r.pid, { dshPid: r.dshPid });
+      markRunCancelled(r.runId);
+      cancelledList.push(r.runId);
+    }
+
+    if (cancelledList.length > 0) {
+      return {
+        content: [{ type: 'text', text: `已取消任务：${cancelledList.join(', ')}。` }],
+        structuredContent: { ok: true, cancelled: cancelledList },
+      };
     }
     return { content: [{ type: 'text', text: '当前没有正在运行的任务。' }], structuredContent: model.toCompactState() };
   },

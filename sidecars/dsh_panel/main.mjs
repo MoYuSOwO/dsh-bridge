@@ -10,9 +10,11 @@ import {
   writeRunState,
   writeAnswer,
   writeCancel,
+  markRunCancelled,
+  reconcileStaleRun,
   touchPanelHeartbeat,
 } from '../../state-store.mjs';
-import { signalCancelProcess } from '../../dsh-runtime.mjs';
+import { isPidAlive, signalCancelProcess } from '../../dsh-runtime.mjs';
 import {
   getFullSettingsSnapshot,
   saveRuntimeSettings,
@@ -59,7 +61,9 @@ function createApiHandlers(getDefaultConvId = () => '') {
       const requestedScope = data.scope === 'all' ? 'all' : 'conv';
       const stepsLimit = Math.max(1, Math.min(2000, Number(data.stepsLimit) || 80));
 
-      const allRuns = listRuns({ limit: 30 });
+      const allRuns = listRuns({ limit: 30 }).map((r) =>
+        reconcileStaleRun(r, { isPidAliveFn: isPidAlive, graceMs: 5000 }),
+      );
       const convRuns = convId ? allRuns.filter((r) => r.conversationId === convId) : [];
       const useConv = requestedScope === 'conv' && convRuns.length > 0;
       const visibleRuns = useConv ? convRuns : allRuns;
@@ -78,6 +82,9 @@ function createApiHandlers(getDefaultConvId = () => '') {
           activeMeta = readRunStateWithMeta(pick.runId);
           activeState = activeMeta?.data ?? pick;
         }
+      }
+      if (activeState) {
+        activeState = reconcileStaleRun(activeState, { isPidAliveFn: isPidAlive, graceMs: 5000 });
       }
 
       const activeRunId = activeState?.runId || '';
@@ -157,10 +164,11 @@ function createApiHandlers(getDefaultConvId = () => '') {
     postCancel(data = {}) {
       const runId = String(data.runId || '');
       if (!runId) return { ok: false, error: 'missing runId' };
-      writeCancel(runId);
       const st = readRunState(runId);
-      signalCancelProcess(st?.pid);
-      return { ok: true };
+      writeCancel(runId);
+      signalCancelProcess(st?.pid, { dshPid: st?.dshPid });
+      const updated = markRunCancelled(runId);
+      return { ok: true, status: updated?.status || 'cancelled' };
     },
 
     getSettings() {

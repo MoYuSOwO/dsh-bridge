@@ -122,14 +122,14 @@ async function main() {
   let cancelled = false;
   let stopCancelWatch = () => {};
 
-  const finalize = async (exitCode) => {
+  const finalize = async (exitCode, { forceShutdown = false } = {}) => {
     if (finishing) return;
     finishing = true;
     stopCancelWatch();
     try { pruneSessions(log); } catch {}
     try { pruneRuns(30); } catch {}
     flushRunWrites(model);
-    await runtime.shutdown();
+    await runtime.shutdown({ force: forceShutdown });
     printReport(model);
     process.exit(exitCode);
   };
@@ -143,8 +143,8 @@ async function main() {
     model.endedAt = Date.now();
     model.rev++;
     model.updatedAt = Date.now();
-    // DSH SDK 协议无 session/cancel，finalize() 会通过 runtime.shutdown() 真正终止子进程。
-    await finalize(130);
+    // DSH SDK 协议无 session/cancel，finalize() 会通过 runtime.shutdown({ force: true }) 终止进程树。
+    await finalize(130, { forceShutdown: true });
   };
 
   stopCancelWatch = watchCancel(runId, () => {
@@ -165,6 +165,13 @@ async function main() {
       process.stderr.write(`[debug] ${type} ${ev?.type ?? ''} ${JSON.stringify(ev).slice(0, 600)}\n`);
     }
     if (cancelled) return;
+    if (type === 'runtime-started') {
+      model.dshPid = payload?.pid || null;
+      model.rev++;
+      model.updatedAt = Date.now();
+      writeRunState(model, { immediate: true });
+      return;
+    }
     if (type === 'runtime-exit') {
       if (idleGraceTimer) { clearTimeout(idleGraceTimer); idleGraceTimer = null; }
       if (model.status === 'running' || model.status === 'waiting-answer') {

@@ -41,14 +41,57 @@ export function notifyDesktop(kind, detail, { panelActive = false } = {}) {
   }
 }
 
-export function signalCancelProcess(pid) {
-  if (!pid || !Number.isInteger(pid) || pid === process.pid) return;
-  // Windows 的 process.kill(pid, 'SIGTERM') 会强杀进程跳过 shutdown 清理；
-  // Windows 下依赖 writeCancel(runId) 文件信号让 dsh-run.mjs 优雅退出。
-  if (process.platform !== 'win32') {
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === 'EPERM';
+  }
+}
+
+function killPidBestEffort(pid, signal = 'SIGTERM', { processGroup = false } = {}) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  if (process.platform === 'win32') {
+    if (signal === 'SIGKILL') {
+      try {
+        execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { timeout: 3000 }, () => {});
+      } catch {}
+    }
+    return;
+  }
+  if (processGroup) {
     try {
-      process.kill(pid, 'SIGTERM');
+      process.kill(-pid, signal);
+      return;
     } catch {}
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {}
+}
+
+export function signalCancelProcess(pid, { dshPid = null, escalateMs = 2500 } = {}) {
+  const validPid = Number.isInteger(pid) && pid > 0 && pid !== process.pid ? pid : null;
+  const validDshPid = Number.isInteger(dshPid) && dshPid > 0 && dshPid !== process.pid ? dshPid : null;
+
+  // Windows 的 process.kill(pid, 'SIGTERM') 会强杀进程跳过 shutdown 清理；
+  // Windows 下先依赖 writeCancel(runId) 文件信号让 dsh-run.mjs 优雅退出，超时后再 taskkill /T /F 兜底。
+  if (process.platform !== 'win32') {
+    if (validPid) killPidBestEffort(validPid, 'SIGTERM');
+  }
+
+  if (escalateMs > 0 && (validPid || validDshPid)) {
+    const t = setTimeout(() => {
+      if (validDshPid && isPidAlive(validDshPid)) {
+        killPidBestEffort(validDshPid, 'SIGKILL', { processGroup: true });
+      }
+      if (validPid && isPidAlive(validPid)) {
+        killPidBestEffort(validPid, 'SIGKILL');
+      }
+    }, escalateMs);
+    if (typeof t.unref === 'function') t.unref();
   }
 }
 
@@ -191,8 +234,13 @@ export class DshRuntime {
       stdio: ['pipe', 'pipe', 'pipe'],
       cwd: want,
       shell: useShell,
+      // POSIX 下让 dsh 拥有独立进程组，取消时可一次性清理 dsh 及其 bash/测试子进程树
+      detached: process.platform !== 'win32',
       env: { ...process.env, DSH_PERMISSION_MODE: cfg.permissionMode },
     });
+    if (this.proc.pid) {
+      this.emit('runtime-started', { pid: this.proc.pid });
+    }
 
     this.proc.stdout.on('data', (d) => this._onData(d));
     this.proc.stderr.on('data', (d) => this.log('[dsh stderr]', d.toString().slice(0, 800)));
@@ -372,17 +420,44 @@ export class DshRuntime {
     return this.request('session/wait', { sessionId: this.sessionId }, timeoutMs);
   }
 
-  async shutdown() {
-    if (!this.proc) return;
+  async shutdown({ force = false } = {}) {
+    const proc = this.proc;
+    if (!proc) return;
+    const dshPid = proc.pid;
     try {
-      await this.request('shutdown', {}, 5000);
+      await this.request('shutdown', {}, force ? 1500 : 5000);
     } catch {}
-    try {
-      this.proc.kill();
-    } catch {}
+
     this.proc = null;
     this.initialized = false;
     this.sessionId = null;
+
+    if (proc.exitCode === null && !proc.killed) {
+      if (process.platform !== 'win32' && dshPid) {
+        killPidBestEffort(dshPid, 'SIGTERM', { processGroup: true });
+      } else {
+        try { proc.kill(); } catch {}
+      }
+
+      // 等最多 800ms 让子进程自然退出，不退则强制 SIGKILL / taskkill 清理整个进程树
+      await new Promise((resolve) => {
+        if (proc.exitCode !== null) return resolve();
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        proc.once('exit', finish);
+        const timer = setTimeout(() => {
+          if (dshPid && isPidAlive(dshPid)) {
+            killPidBestEffort(dshPid, 'SIGKILL', { processGroup: true });
+          }
+          finish();
+        }, 800);
+      });
+    }
   }
 }
 
@@ -417,6 +492,7 @@ export class RunModel {
   constructor({ runId, task, sessionId, cwd, conversationId = '', pid = process.pid } = {}) {
     this.runId = runId || 'run-' + Date.now().toString(36) + '-' + randomUUID().slice(0, 4);
     this.pid = pid;
+    this.dshPid = null;
     this.conversationId = conversationId || '';
     this.status = 'idle'; // idle | running | waiting-answer | done | error | cancelled
     this.task = task || '';
@@ -445,6 +521,7 @@ export class RunModel {
   reset({ runId, task, sessionId, cwd, conversationId, pid }) {
     this.runId = runId;
     if (pid !== undefined) this.pid = pid;
+    this.dshPid = null;
     if (conversationId !== undefined) this.conversationId = conversationId || '';
     this.status = 'running';
     this.task = task;
@@ -637,6 +714,7 @@ export class RunModel {
     return {
       runId: this.runId,
       pid: this.pid,
+      dshPid: this.dshPid,
       conversationId: this.conversationId,
       status: this.status,
       task: this.task,

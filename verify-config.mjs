@@ -325,6 +325,41 @@ try {
   assert.equal(customCred?.source, '~/.dsh/.env');
   console.log('✓ 7. Write-only credential update & zero-leak verified');
 
+  // 8. Cancel 孤儿进程收敛 & markRunCancelled 立即更新状态验证
+  const store = await import('./state-store.mjs');
+  const runtimeMod = await import('./dsh-runtime.mjs');
+  assert.equal(runtimeMod.isPidAlive(process.pid), true, 'Current process PID should be alive');
+  assert.equal(runtimeMod.isPidAlive(999999), false, 'Non-existent PID should be dead');
+
+  const deadRun = {
+    runId: 'run-dead-orphan',
+    pid: 999999,
+    status: 'running',
+    task: 'dead task',
+    startedAt: Date.now() - 20000,
+    updatedAt: Date.now() - 15000,
+    rev: 1,
+  };
+  store.writeRunState(deadRun, { immediate: true });
+  const marked = store.markRunCancelled('run-dead-orphan');
+  assert.equal(marked.status, 'cancelled', 'markRunCancelled should immediately mark dead run cancelled');
+  assert.equal(store.readRunState('run-dead-orphan')?.status, 'cancelled');
+
+  const zombieRun = {
+    runId: 'run-zombie-auto',
+    pid: 999998,
+    status: 'running',
+    task: 'zombie task',
+    startedAt: Date.now() - 20000,
+    updatedAt: Date.now() - 10000,
+    rev: 1,
+  };
+  store.writeRunState(zombieRun, { immediate: true });
+  const reconciled = store.reconcileStaleRun(zombieRun, { isPidAliveFn: runtimeMod.isPidAlive, graceMs: 5000 });
+  assert.equal(reconciled.status, 'error', 'reconcileStaleRun should auto-reconcile dead PID without cancel file to error');
+  assert.equal(store.readRunState('run-zombie-auto')?.status, 'error');
+  console.log('✓ 8. Dead-PID cancel & zombie auto-reconciliation verified');
+
   console.log('\nALL CONFIG VERIFICATIONS PASSED!');
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

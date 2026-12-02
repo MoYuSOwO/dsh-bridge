@@ -210,11 +210,19 @@ async function copyText(text: string) {
 const actions: Actions = {
   cancel: () => {
     if (!state?.runId) return;
+    const rid = state.runId;
     void apiFetch('/api/cancel', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ runId: state.runId }),
-    }).then(() => refresh(true)).catch(() => {});
+      body: JSON.stringify({ runId: rid }),
+    })
+      .then(() => {
+        lastEtag = '';
+        return refresh(true);
+      })
+      .catch((e) => {
+        console.error('cancel failed', e);
+      });
   },
   sendReply: () => {
     const text = state?.result ?? '(无输出)';

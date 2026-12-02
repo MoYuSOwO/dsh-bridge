@@ -331,6 +331,59 @@ export function writeCancel(runId) {
   atomicWriteJson(cancelPath(runId), { runId, cancelledAt: Date.now() });
 }
 
+export function clearCancelFile(runId) {
+  try {
+    const p = cancelPath(runId);
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  } catch {}
+}
+
+export function markRunCancelled(runId) {
+  if (!runId) return null;
+  const st = readRunState(runId);
+  if (!st) return null;
+  if (st.status === 'running' || st.status === 'waiting-answer') {
+    const next = {
+      ...st,
+      status: 'cancelled',
+      pendingQuestion: null,
+      endedAt: Date.now(),
+      rev: (st.rev || 0) + 1,
+      updatedAt: Date.now(),
+    };
+    writeRunState(next, { immediate: true });
+    return next;
+  }
+  return st;
+}
+
+/**
+ * 若某条状态仍停留在 running/waiting-answer，但宿主进程 PID 已经死亡且超过宽限期，
+ * 自动收敛为 cancelled（若存在取消信号文件）或 error，防止孤儿状态永远卡在“运行中”。
+ */
+export function reconcileStaleRun(st, { isPidAliveFn, graceMs = 5000 } = {}) {
+  if (!st || (st.status !== 'running' && st.status !== 'waiting-answer')) return st;
+  if (typeof isPidAliveFn !== 'function') return st;
+  if (!Number.isInteger(st.pid) || st.pid <= 0 || st.pid === process.pid) return st;
+  const lastAt = st.updatedAt || st.startedAt || 0;
+  if (graceMs > 0 && Date.now() - lastAt < graceMs) return st;
+  if (isPidAliveFn(st.pid)) return st;
+
+  const hasCancel = fs.existsSync(cancelPath(st.runId));
+  if (hasCancel) clearCancelFile(st.runId);
+  const next = {
+    ...st,
+    status: hasCancel ? 'cancelled' : 'error',
+    error: hasCancel ? st.error : (st.error || '后台进程已意外终止（未正常退出）'),
+    pendingQuestion: null,
+    endedAt: st.endedAt || lastAt || Date.now(),
+    rev: (st.rev || 0) + 1,
+    updatedAt: Date.now(),
+  };
+  writeRunState(next, { immediate: true });
+  return next;
+}
+
 export function watchCancel(runId, onCancel) {
   const { cancels } = ensureStateDirs();
   const target = cancelPath(runId);
